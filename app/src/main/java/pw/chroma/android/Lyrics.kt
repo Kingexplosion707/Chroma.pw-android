@@ -57,7 +57,7 @@ object LyricsRepo {
             val q = "artist_name=${enc(firstArtist)}&track_name=${enc(cleanTitle)}&album_name=${enc(album)}" +
                 (if (durationMs > 0) "&duration=${durationMs / 1000}" else "")
             parse(get("$BASE/get?$q"), durationMs) ?: search(cleanTitle, firstArtist, durationMs)
-        } catch (e: Exception) { null }
+        } catch (e: Exception) { return@withContext null } // a lost connection is not "no lyrics": ask again next time
         synchronized(cache) { cache[key] = result; if (cache.size > 40) cache.remove(cache.keys.first()) }
         result
     }
@@ -94,8 +94,8 @@ object LyricsRepo {
         if (body == null) return null
         val o = JSONObject(body)
         if (o.optBoolean("instrumental", false)) return Lyrics(instrumental = true)
-        val synced = o.optString("syncedLyrics", "")
-        val plain = o.optString("plainLyrics", "").ifBlank { null }
+        val synced = o.text("syncedLyrics")
+        val plain = o.text("plainLyrics").ifBlank { null }
         val raw = synced.lines().mapNotNull { lineRe.find(it.trim())?.destructured }
             .map { (m, s, t) -> ms(m, s) to t }
             .sortedBy { it.first }

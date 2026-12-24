@@ -8,6 +8,8 @@ import android.os.Build
 import android.util.Base64
 import androidx.compose.runtime.mutableStateOf
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -68,6 +70,9 @@ data class PlayerSnap(
     val contextUri: String?,
     val at: Long = System.currentTimeMillis(),
 )
+
+/** optString() turns a JSON null into the text "null". */
+fun JSONObject.text(key: String): String = if (isNull(key)) "" else optString(key)
 
 class ApiException(msg: String, val code: Int = 0) : Exception(msg)
 
@@ -132,7 +137,7 @@ object Api {
 
     suspend fun refreshProfile() {
         val me = call("GET", "/me") ?: return
-        val name = me.optString("display_name").ifBlank { me.optString("id") }
+        val name = me.text("display_name").ifBlank { me.optString("id") }
         val image = img(me)
         sp?.edit()?.putString("user", name)?.putString("userImage", image)?.putString("userId", me.optString("id"))?.apply()
         userName.value = name; userImage.value = image; userId.value = me.optString("id")
@@ -157,8 +162,11 @@ object Api {
         r.optString("refresh_token").takeIf { it.isNotEmpty() }?.let { sp?.edit()?.putString("refresh", it)?.apply() }
     }
 
-    private suspend fun token(): String {
-        if (access.isNotEmpty() && System.currentTimeMillis() < expiresAt) return access
+    /** One refresh at a time: Spotify swaps the refresh token on use, so a second one with the old token fails and signs you out. */
+    private val tokenLock = Mutex()
+
+    private suspend fun token(): String = tokenLock.withLock {
+        if (access.isNotEmpty() && System.currentTimeMillis() < expiresAt) return@withLock access
         val rt = sp?.getString("refresh", null) ?: throw ApiException("Not connected to Spotify")
         try {
             saveToken(tokenRequest("grant_type=refresh_token&refresh_token=${enc(rt)}&client_id=${enc(clientId)}"))
@@ -166,7 +174,7 @@ object Api {
             if (e.message?.contains("revoked", true) == true || e.message?.contains("invalid", true) == true) logout()
             throw e
         }
-        return access
+        access
     }
 
     fun enc(s: String): String = URLEncoder.encode(s, "UTF-8")
@@ -226,7 +234,7 @@ object Api {
     fun item(type: String, o: JSONObject?): Item? {
         o ?: return null
         val uri = o.optString("uri"); if (uri.isEmpty()) return null
-        val owner = o.optJSONObject("owner")?.optString("display_name").orEmpty()
+        val owner = o.optJSONObject("owner")?.text("display_name").orEmpty()
         val sub = when (type) {
             "album" -> listOfNotNull(o.optString("release_date").take(4).ifBlank { null }, artists(o).joinToString(", ") { it.name }).joinToString(" • ")
             "playlist" -> if (owner.isNotBlank()) "Playlist • $owner" else "Playlist"
@@ -292,7 +300,7 @@ object Api {
             tracks += entries(r)
             next = r.optString("next").takeIf { s -> s.startsWith("http") }
         }
-        val h = Header(it, android.text.Html.fromHtml(p.optString("description"), 0).toString(),
+        val h = Header(it, android.text.Html.fromHtml(p.text("description"), 0).toString(),
             p.optJSONObject("followers")?.optInt("total") ?: 0, tracksObj?.optInt("total") ?: tracks.size)
         return h to tracks
     }
